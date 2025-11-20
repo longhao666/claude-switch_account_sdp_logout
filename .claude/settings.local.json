@@ -1,0 +1,13 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(openspec:*)",
+      "Bash(mkdir -p \"openspec/changes/add-user-login-detector/specs/user-login-detection\")",
+      "Bash(g++:*)",
+      "Bash(make clean:*)",
+      "Bash(make:*)"
+    ],
+    "deny": [],
+    "ask": []
+  }
+}
