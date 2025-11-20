@@ -67,12 +67,17 @@ cmake .. -G "Visual Studio 16 2019"
 cmake --build . --config Release
 ```
 
-#### 使用 MinGW
+#### 使用 MinGW (CMake)
 ```cmd
 mkdir build
 cd build
 cmake .. -G "MinGW Makefiles"
 cmake --build .
+```
+
+#### 使用 MinGW (直接使用 g++)
+```cmd
+g++ -std=c++11 -I./include src/UserLoginDetector.cpp src/main.cpp -o user_login_detector.exe -ladvapi32 -lwtsapi32
 ```
 
 ### Linux 特定构建
