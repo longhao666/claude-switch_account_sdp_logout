@@ -5,6 +5,7 @@
 #include <functional>
 #include <thread>
 #include <atomic>
+#include <mutex>
 
 /**
  * 跨平台用户登录检测器
@@ -78,6 +79,12 @@ public:
      */
     std::string getLastError() const;
 
+    /**
+     * 获取最后一次记录的用户
+     * @return UserInfo 最后一次记录的用户信息
+     */
+    UserInfo getLastKnownUser() const;
+
 private:
     /**
      * 平台特定的用户获取实现
@@ -96,6 +103,9 @@ private:
     std::thread monitorThread;          // 监控线程
     std::atomic<bool> monitoring;       // 监控标志
     mutable std::string lastError;      // 最后一次错误信息
+
+    UserInfo currentUser;               // 当前记录的用户
+    mutable std::mutex userMutex;       // 保护 currentUser 的互斥锁
 };
 
 #endif // USER_LOGIN_DETECTOR_H

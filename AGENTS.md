@@ -1,5 +1,7 @@
 **沟通语言：所有交流请使用中文。**
 
+** windows系统下行尾需要使用\r\n **
+
 <!-- OPENSPEC:START -->
 # OpenSpec Instructions
 

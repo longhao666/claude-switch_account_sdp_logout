@@ -6,7 +6,8 @@
       "Bash(g++:*)",
       "Bash(make clean:*)",
       "Bash(make:*)",
-      "Bash(./user_login_detector_fixed:*)"
+      "Bash(./user_login_detector_fixed:*)",
+      "Bash(./test_improved.exe:*)"
     ],
     "deny": [],
     "ask": []

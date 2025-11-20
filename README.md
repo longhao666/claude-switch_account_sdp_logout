@@ -127,6 +127,12 @@ int main() {
     // 开始监控,轮询间隔 1000ms
     detector.startMonitoring(onUserChange, 1000);
 
+    // 查询当前记录的用户
+    auto user = detector.getLastKnownUser();
+    if (user.valid) {
+        std::cout << "当前记录的用户: " << user.username << std::endl;
+    }
+
     // 让程序运行一段时间
     std::this_thread::sleep_for(std::chrono::minutes(5));
 
@@ -136,6 +142,18 @@ int main() {
     return 0;
 }
 ```
+
+### 特性说明
+
+#### 用户状态持久化
+- 类内部维护 `currentUser` 成员变量记录当前用户
+- 使用 `std::mutex` 保证线程安全访问
+- 可通过 `getLastKnownUser()` 查询而无需触发系统 API
+
+#### 智能变化检测
+- 只在用户名真正改变时才触发回调
+- 自动过滤无效用户（API 暂时失败）
+- 避免重复通知和误报
 
 ## API 参考
 
@@ -187,6 +205,20 @@ std::string getLastError() const
 获取最后一次错误信息。
 
 **返回值**: 错误信息字符串。
+
+##### getLastKnownUser()
+```cpp
+UserInfo getLastKnownUser() const
+```
+获取最后一次记录的用户信息，无需触发系统 API 调用。
+
+**返回值**: `UserInfo` 结构，包含最后一次记录的用户信息。
+
+**特性**:
+- 线程安全
+- 不触发系统 API 调用（如 WTSQuerySessionInformation 或 getpwuid）
+- 返回缓存的用户信息
+- 如果从未启动监控，返回无效的 UserInfo (valid = false)
 
 ### UserInfo 结构
 

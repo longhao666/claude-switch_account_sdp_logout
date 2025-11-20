@@ -144,6 +144,12 @@ void UserLoginDetector::startMonitoring(UserChangeCallback callback, int pollInt
         return;
     }
 
+    // 初始化当前用户
+    {
+        std::lock_guard<std::mutex> lock(userMutex);
+        currentUser = getCurrentUser();
+    }
+
     monitoring = true;
     monitorThread = std::thread(&UserLoginDetector::monitorThreadFunc, this, callback, pollIntervalMs);
 }
@@ -168,10 +174,14 @@ std::string UserLoginDetector::getLastError() const {
     return lastError;
 }
 
+// 获取最后一次记录的用户
+UserLoginDetector::UserInfo UserLoginDetector::getLastKnownUser() const {
+    std::lock_guard<std::mutex> lock(userMutex);
+    return currentUser;
+}
+
 // 监控线程函数
 void UserLoginDetector::monitorThreadFunc(UserChangeCallback callback, int pollIntervalMs) {
-    UserInfo currentUser = getCurrentUser();
-
     while (monitoring) {
         std::this_thread::sleep_for(std::chrono::milliseconds(pollIntervalMs));
 
@@ -180,16 +190,29 @@ void UserLoginDetector::monitorThreadFunc(UserChangeCallback callback, int pollI
         }
 
         UserInfo newUser = getCurrentUser();
+        UserInfo oldUser;
+        bool userChanged = false;
 
-        if (newUser != currentUser) {
+        {
+            std::lock_guard<std::mutex> lock(userMutex);
+            oldUser = currentUser;
+
+            // 只有在用户真正改变且新用户有效时才更新
+            if (newUser.valid && newUser != currentUser) {
+                currentUser = newUser;
+                userChanged = true;
+            }
+        }
+
+        // 只有真正变化时才回调
+        if (userChanged) {
             try {
-                callback(currentUser, newUser);
+                callback(oldUser, newUser);
             } catch (const std::exception& e) {
                 std::cerr << "Exception in user change callback: " << e.what() << std::endl;
             } catch (...) {
                 std::cerr << "Unknown exception in user change callback" << std::endl;
             }
-            currentUser = newUser;
         }
     }
 }
