@@ -35,6 +35,21 @@ else()
     find_package(Threads REQUIRED)
     target_link_libraries(user_login_detector Threads::Threads)
 
+    # 尝试查找 libsystemd（可选）
+    find_package(PkgConfig)
+    if(PKG_CONFIG_FOUND)
+        pkg_check_modules(SYSTEMD libsystemd)
+        if(SYSTEMD_FOUND)
+            message(STATUS "检测到 libsystemd，启用 systemd-logind 支持")
+            target_include_directories(user_login_detector PRIVATE ${SYSTEMD_INCLUDE_DIRS})
+            target_link_libraries(user_login_detector ${SYSTEMD_LIBRARIES})
+        else()
+            message(STATUS "未检测到 libsystemd，使用传统方法")
+        endif()
+    else()
+        message(STATUS "未找到 pkg-config，跳过 libsystemd 检测")
+    endif()
+
     # 设置 Linux 特定编译选项
     target_compile_options(user_login_detector PRIVATE -Wall -Wextra -Wpedantic)
 endif()

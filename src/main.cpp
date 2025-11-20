@@ -1,4 +1,4 @@
-#include "UserLoginDetector.h"
+﻿#include "UserLoginDetector.h"
 #include <iostream>
 #include <csignal>
 #include <atomic>

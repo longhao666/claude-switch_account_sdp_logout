@@ -12,6 +12,14 @@ else
     PLATFORM := Linux
     CXX := g++
     LIBS := -lpthread
+    # 尝试检测 libsystemd 是否可用
+    HAS_SYSTEMD := $(shell pkg-config --exists libsystemd && echo yes)
+    ifeq ($(HAS_SYSTEMD),yes)
+        LIBS += -lsystemd
+        $(info 检测到 libsystemd，启用 systemd-logind 支持)
+    else
+        $(info 未检测到 libsystemd，使用传统方法)
+    endif
     EXE_EXT :=
     RM := rm -f
 endif

@@ -1,4 +1,4 @@
-#include "UserLoginDetector.h"
+﻿#include "UserLoginDetector.h"
 #include <iostream>
 #include <chrono>
 
@@ -14,6 +14,13 @@
 #include <cstring>
 #include <utmp.h>
 #include <cstdint>
+// systemd-logind D-Bus 支持
+#ifdef __has_include
+  #if __has_include(<systemd/sd-bus.h>)
+    #define HAS_SYSTEMD_DBUS
+    #include <systemd/sd-bus.h>
+  #endif
+#endif
 #endif
 
 // 构造函数
@@ -77,9 +84,140 @@ UserLoginDetector::UserInfo UserLoginDetector::getCurrentUser_Windows() {
     }
 }
 #else
-// Linux 平台实现 - 获取当前活跃控制台用户
+// Linux 平台实现 - 按优先级尝试多种方法获取当前用户
 UserLoginDetector::UserInfo UserLoginDetector::getCurrentUser_Linux() {
-    // 方法1: 尝试从 utmp 获取当前活跃的控制台会话
+    // 方法1: systemd-logind D-Bus 接口（最可靠，适用于现代 Linux 系统）
+    UserInfo user = getCurrentUser_Systemd();
+    if (user.valid) {
+        return user;
+    }
+
+    // 方法2: /proc/self/loginuid（适用于大多数现代系统）
+    user = getCurrentUser_LoginUid();
+    if (user.valid) {
+        return user;
+    }
+
+    // 方法3: utmp 文件（传统方法）
+    user = getCurrentUser_Utmp();
+    if (user.valid) {
+        return user;
+    }
+
+    // 方法4: getuid() 回退（最后的选择）
+    return getCurrentUser_Fallback();
+}
+
+// 方法1: 通过 systemd-logind D-Bus 获取当前会话用户
+UserLoginDetector::UserInfo UserLoginDetector::getCurrentUser_Systemd() {
+#ifdef HAS_SYSTEMD_DBUS
+    sd_bus_error error = SD_BUS_ERROR_NULL;
+    sd_bus_message *reply = nullptr;
+    sd_bus *bus = nullptr;
+    char *session_id = nullptr;
+    char *username = nullptr;
+    int r;
+
+    // 连接到系统总线
+    r = sd_bus_open_system(&bus);
+    if (r < 0) {
+        lastError = "Failed to connect to system bus: " + std::string(strerror(-r));
+        return UserInfo();
+    }
+
+    // 获取当前进程的会话ID
+    r = sd_bus_call_method(
+        bus,
+        "org.freedesktop.login1",           // service
+        "/org/freedesktop/login1",          // object path
+        "org.freedesktop.login1.Manager",   // interface
+        "GetSessionByPID",                  // method
+        &error,
+        &reply,
+        "u",                                // input signature (uint32)
+        (uint32_t)getpid()                  // 当前进程 PID
+    );
+
+    if (r < 0) {
+        lastError = "Failed to call GetSessionByPID: " + std::string(error.message);
+        sd_bus_error_free(&error);
+        sd_bus_unref(bus);
+        return UserInfo();
+    }
+
+    // 读取会话对象路径
+    const char *session_path = nullptr;
+    r = sd_bus_message_read(reply, "o", &session_path);
+    sd_bus_message_unref(reply);
+    reply = nullptr;
+
+    if (r < 0 || session_path == nullptr) {
+        lastError = "Failed to parse GetSessionByPID response";
+        sd_bus_unref(bus);
+        return UserInfo();
+    }
+
+    // 获取会话的 User 属性
+    r = sd_bus_get_property(
+        bus,
+        "org.freedesktop.login1",
+        session_path,
+        "org.freedesktop.login1.Session",
+        "Name",                             // 获取用户名属性
+        &error,
+        &reply,
+        "s"                                 // 期望返回 string
+    );
+
+    if (r < 0) {
+        lastError = "Failed to get session Name property: " + std::string(error.message);
+        sd_bus_error_free(&error);
+        sd_bus_unref(bus);
+        return UserInfo();
+    }
+
+    // 读取用户名
+    r = sd_bus_message_read(reply, "s", &username);
+    if (r < 0 || username == nullptr) {
+        lastError = "Failed to parse session Name property";
+        sd_bus_message_unref(reply);
+        sd_bus_unref(bus);
+        return UserInfo();
+    }
+
+    std::string result_username(username);
+    sd_bus_message_unref(reply);
+    sd_bus_error_free(&error);
+    sd_bus_unref(bus);
+
+    if (!result_username.empty()) {
+        lastError.clear();
+        return UserInfo(result_username);
+    }
+#endif
+    return UserInfo();
+}
+
+// 方法2: 通过 /proc/self/loginuid 获取登录用户
+UserLoginDetector::UserInfo UserLoginDetector::getCurrentUser_LoginUid() {
+    FILE *loginuid_file = fopen("/proc/self/loginuid", "r");
+    if (loginuid_file != nullptr) {
+        uid_t login_uid;
+        if (fscanf(loginuid_file, "%u", &login_uid) == 1 && login_uid != UINT32_MAX) {
+            struct passwd *pw = getpwuid(login_uid);
+            if (pw != nullptr && pw->pw_name != nullptr) {
+                fclose(loginuid_file);
+                lastError.clear();
+                return UserInfo(std::string(pw->pw_name));
+            }
+        }
+        fclose(loginuid_file);
+    }
+    return UserInfo();
+}
+
+// 方法3: 通过 utmp 获取当前活跃控制台用户
+UserLoginDetector::UserInfo UserLoginDetector::getCurrentUser_Utmp() {
     FILE *utmp_file = fopen("/var/run/utmp", "r");
     if (utmp_file != nullptr) {
         struct utmp entry;
@@ -101,23 +239,11 @@ UserLoginDetector::UserInfo UserLoginDetector::getCurrentUser_Linux() {
         }
         fclose(utmp_file);
     }
+    return UserInfo();
+}
 
-    // 方法2: 尝试从 /proc/self/loginuid 获取登录UID（如果可用）
-    FILE *loginuid_file = fopen("/proc/self/loginuid", "r");
-    if (loginuid_file != nullptr) {
-        uid_t login_uid;
-        if (fscanf(loginuid_file, "%u", &login_uid) == 1 && login_uid != UINT32_MAX) {
-            struct passwd *pw = getpwuid(login_uid);
-            if (pw != nullptr && pw->pw_name != nullptr) {
-                fclose(loginuid_file);
-                lastError.clear();
-                return UserInfo(std::string(pw->pw_name));
-            }
-        }
-        fclose(loginuid_file);
-    }
-
-    // 方法3: 回退到 getuid()（获取当前进程用户）
+// 方法4: 回退到 getuid()（获取当前进程用户）
+UserLoginDetector::UserInfo UserLoginDetector::getCurrentUser_Fallback() {
     uid_t uid = getuid();
     struct passwd *pw = getpwuid(uid);
 

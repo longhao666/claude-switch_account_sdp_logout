@@ -1,4 +1,4 @@
-#ifndef USER_LOGIN_DETECTOR_H
+﻿#ifndef USER_LOGIN_DETECTOR_H
 #define USER_LOGIN_DETECTOR_H
 
 #include <string>
@@ -93,6 +93,10 @@ private:
     UserInfo getCurrentUser_Windows();
 #else
     UserInfo getCurrentUser_Linux();
+    UserInfo getCurrentUser_Systemd();      // 通过 systemd-logind D-Bus 获取
+    UserInfo getCurrentUser_LoginUid();     // 通过 /proc/self/loginuid 获取
+    UserInfo getCurrentUser_Utmp();         // 通过 utmp 获取
+    UserInfo getCurrentUser_Fallback();     // 回退到 getuid()
 #endif
 
     /**
