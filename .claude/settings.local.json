@@ -5,7 +5,8 @@
       "Bash(mkdir -p \"openspec/changes/add-user-login-detector/specs/user-login-detection\")",
       "Bash(g++:*)",
       "Bash(make clean:*)",
-      "Bash(make:*)"
+      "Bash(make:*)",
+      "Bash(./user_login_detector_fixed:*)"
     ],
     "deny": [],
     "ask": []

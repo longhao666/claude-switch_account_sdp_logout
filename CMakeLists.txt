@@ -19,8 +19,8 @@ add_executable(user_login_detector ${SOURCES})
 
 # 平台特定配置
 if(WIN32)
-    # Windows 平台需要链接 advapi32
-    target_link_libraries(user_login_detector advapi32)
+    # Windows 平台需要链接 advapi32 和 wtsapi32 (用于获取活跃控制台会话用户)
+    target_link_libraries(user_login_detector advapi32 wtsapi32)
 
     # 设置 Windows 特定编译选项
     if(MSVC)

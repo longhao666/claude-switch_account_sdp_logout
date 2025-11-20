@@ -5,7 +5,7 @@
 ifeq ($(OS),Windows_NT)
     PLATFORM := Windows
     CXX := g++
-    LIBS := -ladvapi32
+    LIBS := -ladvapi32 -lwtsapi32  # wtsapi32 用于获取活跃控制台会话用户
     EXE_EXT := .exe
     RM := del /Q
 else

@@ -5,11 +5,15 @@
 #ifdef _WIN32
 #include <windows.h>
 #include <lmcons.h>
+#include <wtsapi32.h>
+#pragma comment(lib, "wtsapi32.lib")
 #else
 #include <unistd.h>
 #include <pwd.h>
 #include <cerrno>
 #include <cstring>
+#include <utmp.h>
+#include <cstdint>
 #endif
 
 // 构造函数
@@ -31,24 +35,89 @@ UserLoginDetector::UserInfo UserLoginDetector::getCurrentUser() {
 }
 
 #ifdef _WIN32
-// Windows 平台实现
+// Windows 平台实现 - 获取当前活跃控制台会话用户
 UserLoginDetector::UserInfo UserLoginDetector::getCurrentUser_Windows() {
-    char username[UNLEN + 1];
-    DWORD username_len = UNLEN + 1;
+    // 获取活动控制台会话ID
+    DWORD sessionId = WTSGetActiveConsoleSessionId();
+    if (sessionId == 0xFFFFFFFF) {
+        lastError = "WTSGetActiveConsoleSessionId failed: no active console session";
+        std::cerr << lastError << std::endl;
+        return UserInfo();
+    }
 
-    if (GetUserNameA(username, &username_len)) {
-        lastError.clear();
-        return UserInfo(std::string(username));
+    // 获取会话用户信息
+    LPSTR pUserName = nullptr;
+    DWORD bufferSize = 0;
+
+    // 首先获取缓冲区大小
+    if (WTSQuerySessionInformationA(WTS_CURRENT_SERVER_HANDLE, sessionId, WTSUserName,
+                                    &pUserName, &bufferSize)) {
+        if (pUserName != nullptr && bufferSize > 0) {
+            std::string username(pUserName);
+            WTSFreeMemory(pUserName);
+
+            if (!username.empty()) {
+                lastError.clear();
+                return UserInfo(username);
+            } else {
+                lastError = "WTSQuerySessionInformation returned empty username";
+                std::cerr << lastError << std::endl;
+                return UserInfo();
+            }
+        } else {
+            lastError = "WTSQuerySessionInformation returned invalid user data";
+            std::cerr << lastError << std::endl;
+            return UserInfo();
+        }
     } else {
         DWORD error = GetLastError();
-        lastError = "GetUserName failed with error code: " + std::to_string(error);
+        lastError = "WTSQuerySessionInformation failed with error code: " + std::to_string(error);
         std::cerr << lastError << std::endl;
         return UserInfo();
     }
 }
 #else
-// Linux 平台实现
+// Linux 平台实现 - 获取当前活跃控制台用户
 UserLoginDetector::UserInfo UserLoginDetector::getCurrentUser_Linux() {
+    // 方法1: 尝试从 utmp 获取当前活跃的控制台会话
+    FILE *utmp_file = fopen("/var/run/utmp", "r");
+    if (utmp_file != nullptr) {
+        struct utmp entry;
+        while (fread(&entry, sizeof(entry), 1, utmp_file) == 1) {
+            // 检查是否是用户进程且是控制台终端
+            if (entry.ut_type == USER_PROCESS &&
+                (strncmp(entry.ut_line, "tty", 3) == 0 ||
+                 strncmp(entry.ut_line, "pts", 3) == 0 ||
+                 strcmp(entry.ut_line, "console") == 0)) {
+
+                // 获取用户名对应的用户信息
+                struct passwd *pw = getpwnam(entry.ut_user);
+                if (pw != nullptr) {
+                    fclose(utmp_file);
+                    lastError.clear();
+                    return UserInfo(std::string(pw->pw_name));
+                }
+            }
+        }
+        fclose(utmp_file);
+    }
+
+    // 方法2: 尝试从 /proc/self/loginuid 获取登录UID（如果可用）
+    FILE *loginuid_file = fopen("/proc/self/loginuid", "r");
+    if (loginuid_file != nullptr) {
+        uid_t login_uid;
+        if (fscanf(loginuid_file, "%u", &login_uid) == 1 && login_uid != UINT32_MAX) {
+            struct passwd *pw = getpwuid(login_uid);
+            if (pw != nullptr && pw->pw_name != nullptr) {
+                fclose(loginuid_file);
+                lastError.clear();
+                return UserInfo(std::string(pw->pw_name));
+            }
+        }
+        fclose(loginuid_file);
+    }
+
+    // 方法3: 回退到 getuid()（获取当前进程用户）
     uid_t uid = getuid();
     struct passwd *pw = getpwuid(uid);
 

@@ -200,13 +200,16 @@ struct UserInfo {
 ## 平台实现细节
 
 ### Windows
-- 使用 `GetUserName()` API 获取当前用户
-- 链接到 `advapi32.lib`
+- 使用 `WTSGetActiveConsoleSessionId()` 和 `WTSQuerySessionInformation()` API 获取活跃控制台会话用户
+- 链接到 `advapi32.lib` 和 `wtsapi32.lib`
 - 支持 Windows 7 及以上版本
+- **重要**: 获取的是当前活跃控制台会话的用户，而不是进程运行用户
 
 ### Linux
-- 使用 `getuid()` 和 `getpwuid()` 系统调用
+- 使用 `utmp` 文件和 `/proc/self/loginuid` 获取活跃控制台会话用户
+- 回退到 `getuid()` + `getpwuid()` 获取进程用户
 - 使用 POSIX 线程库
+- **重要**: 优先获取当前活跃控制台会话的用户，而不是进程运行用户
 - 支持所有主流 Linux 发行版
 
 ## 性能
