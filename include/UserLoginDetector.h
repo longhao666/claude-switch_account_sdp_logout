@@ -96,7 +96,10 @@ private:
     UserInfo getCurrentUser_Systemd();      // 通过 systemd-logind D-Bus 获取
     UserInfo getCurrentUser_LoginUid();     // 通过 /proc/self/loginuid 获取
     UserInfo getCurrentUser_Utmp();         // 通过 utmp 获取
-    UserInfo getCurrentUser_Fallback();     // 回退到 getuid()
+    UserInfo getCurrentUser_ConsoleDevice(); // 通过 /dev/console 设备所有者检测
+    UserInfo getCurrentUser_ProcFd();      // 通过 /proc/self/fd/0 所有者检测
+    UserInfo getCurrentUser_XdgRuntime();  // 通过 XDG_RUNTIME_DIR 检测
+    UserInfo getCurrentUser_Fallback();    // 回退到 getuid()
 #endif
 
     /**

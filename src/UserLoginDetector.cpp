@@ -14,6 +14,7 @@
 #include <cstring>
 #include <utmp.h>
 #include <cstdint>
+#include <sys/stat.h>  // for stat/fstat
 // systemd-logind D-Bus 支持
 #ifdef __has_include
   #if __has_include(<systemd/sd-bus.h>)
@@ -92,18 +93,43 @@ UserLoginDetector::UserInfo UserLoginDetector::getCurrentUser_Linux() {
     // 如果以root权限运行，优先使用会话管理器检测实际控制台用户
     if (isRunningAsRoot) {
         // 方法1: systemd-logind D-Bus 接口（最可靠）
+        // 使用 ListSessions 遍历所有会话，找到活跃的控制台用户
         UserInfo user = getCurrentUser_Systemd();
         if (user.valid) {
             return user;
         }
 
         // 方法2: utmp 文件（检测实际控制台会话用户）
+        // 在 root 下，优先返回非 root 用户的控制台会话
         user = getCurrentUser_Utmp();
         if (user.valid) {
             return user;
         }
 
-        // 方法3: /proc/self/loginuid（最后的选择，因为root下loginuid不变）
+        // 方法3: /dev/console 设备所有者（不依赖systemd）
+        // 在图形界面下，/dev/console 通常是当前控制台会话的所有者
+        user = getCurrentUser_ConsoleDevice();
+        if (user.valid) {
+            return user;
+        }
+
+        // 方法4: /proc/self/fd/0 所有者（标准输入）
+        // 如果程序附加到终端，可以检测终端所有者
+        user = getCurrentUser_ProcFd();
+        if (user.valid) {
+            return user;
+        }
+
+        // 方法5: XDG_RUNTIME_DIR 环境变量（图形界面）
+        // 在图形界面下，每个用户有独立的 XDG_RUNTIME_DIR
+        user = getCurrentUser_XdgRuntime();
+        if (user.valid) {
+            return user;
+        }
+
+        // 方法6: /proc/self/loginuid（警告：root下loginuid不会随用户切换而改变）
+        // 这只会返回最初登录的用户，不是当前控制台用户
+        // 作为最后选择
         user = getCurrentUser_LoginUid();
         if (user.valid) {
             return user;
@@ -117,6 +143,7 @@ UserLoginDetector::UserInfo UserLoginDetector::getCurrentUser_Linux() {
         }
 
         // 方法2: /proc/self/loginuid（适用于大多数现代系统）
+        // 普通用户下，loginuid 是可靠的（不会改变）
         user = getCurrentUser_LoginUid();
         if (user.valid) {
             return user;
@@ -127,9 +154,21 @@ UserLoginDetector::UserInfo UserLoginDetector::getCurrentUser_Linux() {
         if (user.valid) {
             return user;
         }
+
+        // 方法4: /dev/console 设备所有者（不依赖systemd）
+        user = getCurrentUser_ConsoleDevice();
+        if (user.valid) {
+            return user;
+        }
+
+        // 方法5: XDG_RUNTIME_DIR 环境变量（图形界面）
+        user = getCurrentUser_XdgRuntime();
+        if (user.valid) {
+            return user;
+        }
     }
 
-    // 方法4: getuid() 回退（最后的选择）
+    // 方法N: getuid() 回退（最后的选择）
     return getCurrentUser_Fallback();
 }
 
@@ -365,8 +404,11 @@ UserLoginDetector::UserInfo UserLoginDetector::getCurrentUser_Utmp() {
     }
 
     struct utmp entry;
-    UserInfo primaryUser;      // 主要候选 (console, tty1)
-    UserInfo secondaryUser;    // 次要候选 (ttyN, pts/N)
+    UserInfo foundUser;
+    bool isRunningAsRoot = (getuid() == 0);
+
+    // 在 root 权限下，优先找非 root 的控制台用户
+    // 普通用户下，直接找当前用户的会话
 
     while (fread(&entry, sizeof(entry), 1, utmp_file) == 1) {
         // 只处理用户登录记录
@@ -374,19 +416,17 @@ UserLoginDetector::UserInfo UserLoginDetector::getCurrentUser_Utmp() {
             continue;
         }
 
-        // 检查终端线路是否有效
+        // 检查终端线路和用户名是否有效
         if (entry.ut_line[0] == '\0' || entry.ut_user[0] == '\0') {
             continue;
         }
 
-        // 检查是否是控制台会话
+        // 检查是否是控制台会话 (忽略 pts - 远程终端)
         bool is_console = (strcmp(entry.ut_line, "console") == 0);
-        bool is_tty1 = (strcmp(entry.ut_line, "tty1") == 0);
         bool is_tty = (strncmp(entry.ut_line, "tty", 3) == 0);
-        bool is_pts = (strncmp(entry.ut_line, "pts", 3) == 0);
 
-        // 只处理我们关心的终端类型
-        if (!is_console && !is_tty1 && !is_tty && !is_pts) {
+        // 只处理物理控制台会话，忽略 pts (远程登录)
+        if (!is_console && !is_tty) {
             continue;
         }
 
@@ -398,45 +438,36 @@ UserLoginDetector::UserInfo UserLoginDetector::getCurrentUser_Utmp() {
 
         std::string username(pw->pw_name);
 
-        // 优先级1: console (最高优先级)
-        if (is_console) {
+        // 如果是在 root 权限下运行，优先找非 root 用户
+        // 因为 root 可能是通过 su/sudo 切换的，不是真正的控制台登录用户
+        if (isRunningAsRoot) {
+            // 找到非 root 用户，立即返回（这是最可能的真实控制台用户）
+            if (username != "root") {
+                fclose(utmp_file);
+                lastError.clear();
+                return UserInfo(username);
+            }
+            // 如果是 root，先记录下来作为备选
+            if (!foundUser.valid) {
+                foundUser = UserInfo(username);
+            }
+        } else {
+            // 普通用户，返回第一个匹配的控制台用户
             fclose(utmp_file);
             lastError.clear();
             return UserInfo(username);
-        }
-
-        // 优先级2: tty1 (通常是第一个虚拟控制台)
-        if (is_tty1) {
-            fclose(utmp_file);
-            lastError.clear();
-            return UserInfo(username);
-        }
-
-        // 优先级3: 其他 tty (如 tty7 图形界面)
-        if (is_tty && !primaryUser.valid) {
-            primaryUser = UserInfo(username);
-        }
-
-        // 优先级4: pts (远程登录或终端仿真器)
-        if (is_pts && !secondaryUser.valid) {
-            secondaryUser = UserInfo(username);
         }
     }
 
     fclose(utmp_file);
 
-    // 返回找到的用户（按优先级）
-    if (primaryUser.valid) {
+    // 如果找到用户（可能是 root 作为备选）
+    if (foundUser.valid) {
         lastError.clear();
-        return primaryUser;
+        return foundUser;
     }
 
-    if (secondaryUser.valid) {
-        lastError.clear();
-        return secondaryUser;
-    }
-
-    lastError = "No active user session found in utmp";
+    lastError = "No active console user session found in utmp";
     return UserInfo();
 }
 
@@ -462,6 +493,92 @@ UserLoginDetector::UserInfo UserLoginDetector::getCurrentUser_Fallback() {
         std::cerr << "[Fallback] " << lastError << std::endl;
         return UserInfo();
     }
+}
+
+// 方法5: 通过 /dev/console 设备所有者检测当前控制台用户（不依赖systemd）
+UserLoginDetector::UserInfo UserLoginDetector::getCurrentUser_ConsoleDevice() {
+    struct stat st;
+
+    // 打开 /dev/console 设备的元数据
+    if (stat("/dev/console", &st) == 0) {
+        struct passwd *pw = getpwuid(st.st_uid);
+
+        if (pw != nullptr && pw->pw_name != nullptr && strlen(pw->pw_name) > 0) {
+            // 在 root 权限下，优先返回非 root 用户
+            bool isRunningAsRoot = (getuid() == 0);
+            if (isRunningAsRoot && std::string(pw->pw_name) == "root") {
+                lastError = "/dev/console owned by root, skipping in root context";
+                return UserInfo();
+            }
+
+            lastError.clear();
+            return UserInfo(std::string(pw->pw_name));
+        } else {
+            lastError = "getpwuid failed for /dev/console owner: " + std::to_string(st.st_uid);
+        }
+    } else {
+        lastError = "Failed to stat /dev/console: " + std::string(strerror(errno));
+    }
+
+    return UserInfo();
+}
+
+// 方法6: 通过 /proc/self/fd/0 所有者检测当前用户（标准输入）
+UserLoginDetector::UserInfo UserLoginDetector::getCurrentUser_ProcFd() {
+    struct stat st;
+
+    // stat 标准输入（文件描述符0）
+    if (fstat(0, &st) == 0) {
+        struct passwd *pw = getpwuid(st.st_uid);
+
+        if (pw != nullptr && pw->pw_name != nullptr && strlen(pw->pw_name) > 0) {
+            lastError.clear();
+            return UserInfo(std::string(pw->pw_name));
+        } else {
+            lastError = "getpwuid failed for fd0 owner: " + std::to_string(st.st_uid);
+        }
+    } else {
+        lastError = "Failed to fstat fd 0: " + std::string(strerror(errno));
+    }
+
+    return UserInfo();
+}
+
+// 方法7: 通过 XDG_RUNTIME_DIR 环境变量检测当前用户（图形界面）
+UserLoginDetector::UserInfo UserLoginDetector::getCurrentUser_XdgRuntime() {
+    const char *xdg_runtime_dir = getenv("XDG_RUNTIME_DIR");
+
+    if (xdg_runtime_dir != nullptr && strlen(xdg_runtime_dir) > 0) {
+        // XDG_RUNTIME_DIR 通常是 /run/user/<uid>
+        // 提取路径中的 UID
+        std::string path(xdg_runtime_dir);
+
+        // 查找最后一个 '/' 后面的内容
+        size_t last_slash = path.rfind('/');
+        if (last_slash != std::string::npos && last_slash + 1 < path.length()) {
+            std::string uid_str = path.substr(last_slash + 1);
+
+            try {
+                uid_t uid = std::stoi(uid_str);
+                struct passwd *pw = getpwuid(uid);
+
+                if (pw != nullptr && pw->pw_name != nullptr && strlen(pw->pw_name) > 0) {
+                    lastError.clear();
+                    return UserInfo(std::string(pw->pw_name));
+                } else {
+                    lastError = "getpwuid failed for XDG_RUNTIME_DIR uid: " + uid_str;
+                }
+            } catch (...) {
+                lastError = "Failed to parse UID from XDG_RUNTIME_DIR: " + uid_str;
+            }
+        } else {
+            lastError = "Invalid XDG_RUNTIME_DIR format: " + path;
+        }
+    } else {
+        lastError = "XDG_RUNTIME_DIR environment variable not set";
+    }
+
+    return UserInfo();
 }
 #endif
 
