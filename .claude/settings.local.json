@@ -9,7 +9,9 @@
       "Bash(./user_login_detector_fixed:*)",
       "Bash(./test_improved.exe:*)",
       "Bash(unix2dos include/UserLoginDetector.h src/UserLoginDetector.cpp src/main.cpp test_improved.cpp)",
-      "Bash(unix2dos include/UserLoginDetector.h src/UserLoginDetector.cpp Makefile CMakeLists.txt)"
+      "Bash(unix2dos include/UserLoginDetector.h src/UserLoginDetector.cpp Makefile CMakeLists.txt)",
+      "Bash(mkdir:*)",
+      "Bash(./test_linux_fix.exe)"
     ],
     "deny": [],
     "ask": []

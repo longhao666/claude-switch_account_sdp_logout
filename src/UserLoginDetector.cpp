@@ -86,22 +86,47 @@ UserLoginDetector::UserInfo UserLoginDetector::getCurrentUser_Windows() {
 #else
 // Linux 平台实现 - 按优先级尝试多种方法获取当前用户
 UserLoginDetector::UserInfo UserLoginDetector::getCurrentUser_Linux() {
-    // 方法1: systemd-logind D-Bus 接口（最可靠，适用于现代 Linux 系统）
-    UserInfo user = getCurrentUser_Systemd();
-    if (user.valid) {
-        return user;
-    }
+    // 检测当前是否以root权限运行
+    bool isRunningAsRoot = (getuid() == 0);
 
-    // 方法2: /proc/self/loginuid（适用于大多数现代系统）
-    user = getCurrentUser_LoginUid();
-    if (user.valid) {
-        return user;
-    }
+    // 如果以root权限运行，优先使用会话管理器检测实际控制台用户
+    if (isRunningAsRoot) {
+        // 方法1: systemd-logind D-Bus 接口（最可靠）
+        UserInfo user = getCurrentUser_Systemd();
+        if (user.valid) {
+            return user;
+        }
 
-    // 方法3: utmp 文件（传统方法）
-    user = getCurrentUser_Utmp();
-    if (user.valid) {
-        return user;
+        // 方法2: utmp 文件（检测实际控制台会话用户）
+        user = getCurrentUser_Utmp();
+        if (user.valid) {
+            return user;
+        }
+
+        // 方法3: /proc/self/loginuid（最后的选择，因为root下loginuid不变）
+        user = getCurrentUser_LoginUid();
+        if (user.valid) {
+            return user;
+        }
+    } else {
+        // 普通用户运行，保持原有优先级顺序
+        // 方法1: systemd-logind D-Bus 接口（最可靠，适用于现代 Linux 系统）
+        UserInfo user = getCurrentUser_Systemd();
+        if (user.valid) {
+            return user;
+        }
+
+        // 方法2: /proc/self/loginuid（适用于大多数现代系统）
+        user = getCurrentUser_LoginUid();
+        if (user.valid) {
+            return user;
+        }
+
+        // 方法3: utmp 文件（传统方法）
+        user = getCurrentUser_Utmp();
+        if (user.valid) {
+            return user;
+        }
     }
 
     // 方法4: getuid() 回退（最后的选择）
@@ -114,8 +139,6 @@ UserLoginDetector::UserInfo UserLoginDetector::getCurrentUser_Systemd() {
     sd_bus_error error = SD_BUS_ERROR_NULL;
     sd_bus_message *reply = nullptr;
     sd_bus *bus = nullptr;
-    char *session_id = nullptr;
-    char *username = nullptr;
     int r;
 
     // 连接到系统总线
@@ -125,17 +148,121 @@ UserLoginDetector::UserInfo UserLoginDetector::getCurrentUser_Systemd() {
         return UserInfo();
     }
 
-    // 获取当前进程的会话ID
+    // 检测是否以root权限运行
+    bool isRunningAsRoot = (getuid() == 0);
+
+    if (isRunningAsRoot) {
+        // 以root权限运行时，使用 ListSessions 获取所有会话，找到活跃的控制台会话
+        // 因为当前进程的PID不会改变，GetSessionByPID 返回的是进程的原始会话，不是当前控制台会话
+
+        r = sd_bus_call_method(
+            bus,
+            "org.freedesktop.login1",
+            "/org/freedesktop/login1",
+            "org.freedesktop.login1.Manager",
+            "ListSessions",
+            &error,
+            &reply,
+            "",  // 无输入参数
+            nullptr
+        );
+
+        if (r < 0) {
+            lastError = "Failed to call ListSessions: " + std::string(error.message);
+            sd_bus_error_free(&error);
+            sd_bus_unref(bus);
+            return UserInfo();
+        }
+
+        // 读取会话数组: a(susso) - 数组,每个元素是 (string, uint32, string, string, object_path)
+        r = sd_bus_message_enter_container(reply, 'a', "(susso)");
+        if (r < 0) {
+            lastError = "Failed to enter array";
+            sd_bus_message_unref(reply);
+            sd_bus_unref(bus);
+            return UserInfo();
+        }
+
+        // 遍历所有会话，寻找活跃的控制台会话
+        UserInfo foundUser;
+        const char *session_id = nullptr;
+        uint32_t uid_val = 0;
+        const char *user_name = nullptr;
+        const char *seat_id = nullptr;
+        const char *session_path = nullptr;
+
+        while (sd_bus_message_enter_container(reply, 'r', "susso") > 0) {
+            r = sd_bus_message_read(reply, "susso", &session_id, &uid_val, &user_name, &seat_id, &session_path);
+            if (r < 0) {
+                sd_bus_message_exit_container(reply);
+                break;
+            }
+
+            // 检查是否是控制台会话并且有座位（seat）
+            if (session_path != nullptr && seat_id != nullptr && strlen(seat_id) > 0) {
+                // 获取该会话的 Active 属性
+                sd_bus_message *session_reply = nullptr;
+                int active = 0;
+
+                r = sd_bus_get_property(
+                    bus,
+                    "org.freedesktop.login1",
+                    session_path,
+                    "org.freedesktop.login1.Session",
+                    "Active",
+                    &error,
+                    &session_reply,
+                    "b"
+                );
+
+                if (r >= 0) {
+                    r = sd_bus_message_read(session_reply, "b", &active);
+                    sd_bus_message_unref(session_reply);
+                    sd_bus_error_free(&error);
+                    error = SD_BUS_ERROR_NULL;
+
+                    // 如果是活跃会话，获取用户名
+                    if (active && user_name != nullptr) {
+                        foundUser = UserInfo(std::string(user_name));
+                        sd_bus_message_exit_container(reply);
+                        break;
+                    }
+                } else {
+                    sd_bus_error_free(&error);
+                    error = SD_BUS_ERROR_NULL;
+                    sd_bus_message_unref(session_reply);
+                }
+            }
+
+            sd_bus_message_exit_container(reply);
+        }
+
+        sd_bus_message_unref(reply);
+
+        // 如果找到活跃会话的用户
+        if (foundUser.valid) {
+            sd_bus_error_free(&error);
+            sd_bus_unref(bus);
+            lastError.clear();
+            return foundUser;
+        }
+
+        // 没有找到活跃会话，使用 GetSessionByPID 作为备用方案
+        sd_bus_message_unref(reply);
+        reply = nullptr;
+    }
+
+    // 非root权限或备用方案：使用 GetSessionByPID 获取当前进程的会话
     r = sd_bus_call_method(
         bus,
-        "org.freedesktop.login1",           // service
-        "/org/freedesktop/login1",          // object path
-        "org.freedesktop.login1.Manager",   // interface
-        "GetSessionByPID",                  // method
+        "org.freedesktop.login1",
+        "/org/freedesktop/login1",
+        "org.freedesktop.login1.Manager",
+        "GetSessionByPID",
         &error,
         &reply,
-        "u",                                // input signature (uint32)
-        (uint32_t)getpid()                  // 当前进程 PID
+        "u",
+        (uint32_t)getpid()
     );
 
     if (r < 0) {
@@ -145,7 +272,6 @@ UserLoginDetector::UserInfo UserLoginDetector::getCurrentUser_Systemd() {
         return UserInfo();
     }
 
-    // 读取会话对象路径
     const char *session_path = nullptr;
     r = sd_bus_message_read(reply, "o", &session_path);
     sd_bus_message_unref(reply);
@@ -157,16 +283,16 @@ UserLoginDetector::UserInfo UserLoginDetector::getCurrentUser_Systemd() {
         return UserInfo();
     }
 
-    // 获取会话的 User 属性
+    // 获取会话的 Name 属性
     r = sd_bus_get_property(
         bus,
         "org.freedesktop.login1",
         session_path,
         "org.freedesktop.login1.Session",
-        "Name",                             // 获取用户名属性
+        "Name",
         &error,
         &reply,
-        "s"                                 // 期望返回 string
+        "s"
     );
 
     if (r < 0) {
@@ -176,7 +302,7 @@ UserLoginDetector::UserInfo UserLoginDetector::getCurrentUser_Systemd() {
         return UserInfo();
     }
 
-    // 读取用户名
+    const char *username = nullptr;
     r = sd_bus_message_read(reply, "s", &username);
     if (r < 0 || username == nullptr) {
         lastError = "Failed to parse session Name property";
