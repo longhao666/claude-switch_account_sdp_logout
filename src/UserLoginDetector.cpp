@@ -328,16 +328,30 @@ UserLoginDetector::UserInfo UserLoginDetector::getCurrentUser_Systemd() {
 UserLoginDetector::UserInfo UserLoginDetector::getCurrentUser_LoginUid() {
     FILE *loginuid_file = fopen("/proc/self/loginuid", "r");
     if (loginuid_file != nullptr) {
-        uid_t login_uid;
-        if (fscanf(loginuid_file, "%u", &login_uid) == 1 && login_uid != UINT32_MAX) {
-            struct passwd *pw = getpwuid(login_uid);
-            if (pw != nullptr && pw->pw_name != nullptr) {
-                fclose(loginuid_file);
-                lastError.clear();
-                return UserInfo(std::string(pw->pw_name));
+        uid_t login_uid = UINT32_MAX;
+
+        // 读取 loginuid
+        if (fscanf(loginuid_file, "%u", &login_uid) == 1) {
+            fclose(loginuid_file);
+
+            // 检查是否有效 (4294967295 表示未设置)
+            if (login_uid != UINT32_MAX && login_uid != (uid_t)-1) {
+                struct passwd *pw = getpwuid(login_uid);
+                if (pw != nullptr && pw->pw_name != nullptr && strlen(pw->pw_name) > 0) {
+                    lastError.clear();
+                    return UserInfo(std::string(pw->pw_name));
+                } else {
+                    lastError = "getpwuid failed for loginuid: " + std::to_string(login_uid);
+                }
+            } else {
+                lastError = "loginuid not set or invalid (value: " + std::to_string(login_uid) + ")";
             }
+        } else {
+            lastError = "Failed to read loginuid file";
+            fclose(loginuid_file);
         }
-        fclose(loginuid_file);
+    } else {
+        lastError = "Failed to open /proc/self/loginuid: " + std::string(strerror(errno));
     }
     return UserInfo();
 }
@@ -345,45 +359,107 @@ UserLoginDetector::UserInfo UserLoginDetector::getCurrentUser_LoginUid() {
 // 方法3: 通过 utmp 获取当前活跃控制台用户
 UserLoginDetector::UserInfo UserLoginDetector::getCurrentUser_Utmp() {
     FILE *utmp_file = fopen("/var/run/utmp", "r");
-    if (utmp_file != nullptr) {
-        struct utmp entry;
-        while (fread(&entry, sizeof(entry), 1, utmp_file) == 1) {
-            // 检查是否是用户进程且是控制台终端
-            if (entry.ut_type == USER_PROCESS &&
-                (strncmp(entry.ut_line, "tty", 3) == 0 ||
-                 strncmp(entry.ut_line, "pts", 3) == 0 ||
-                 strcmp(entry.ut_line, "console") == 0)) {
-
-                // 获取用户名对应的用户信息
-                struct passwd *pw = getpwnam(entry.ut_user);
-                if (pw != nullptr) {
-                    fclose(utmp_file);
-                    lastError.clear();
-                    return UserInfo(std::string(pw->pw_name));
-                }
-            }
-        }
-        fclose(utmp_file);
+    if (utmp_file == nullptr) {
+        lastError = "Failed to open /var/run/utmp: " + std::string(strerror(errno));
+        return UserInfo();
     }
+
+    struct utmp entry;
+    UserInfo primaryUser;      // 主要候选 (console, tty1)
+    UserInfo secondaryUser;    // 次要候选 (ttyN, pts/N)
+
+    while (fread(&entry, sizeof(entry), 1, utmp_file) == 1) {
+        // 只处理用户登录记录
+        if (entry.ut_type != USER_PROCESS) {
+            continue;
+        }
+
+        // 检查终端线路是否有效
+        if (entry.ut_line[0] == '\0' || entry.ut_user[0] == '\0') {
+            continue;
+        }
+
+        // 检查是否是控制台会话
+        bool is_console = (strcmp(entry.ut_line, "console") == 0);
+        bool is_tty1 = (strcmp(entry.ut_line, "tty1") == 0);
+        bool is_tty = (strncmp(entry.ut_line, "tty", 3) == 0);
+        bool is_pts = (strncmp(entry.ut_line, "pts", 3) == 0);
+
+        // 只处理我们关心的终端类型
+        if (!is_console && !is_tty1 && !is_tty && !is_pts) {
+            continue;
+        }
+
+        // 获取用户名对应的用户信息
+        struct passwd *pw = getpwnam(entry.ut_user);
+        if (pw == nullptr || pw->pw_name == nullptr || strlen(pw->pw_name) == 0) {
+            continue;
+        }
+
+        std::string username(pw->pw_name);
+
+        // 优先级1: console (最高优先级)
+        if (is_console) {
+            fclose(utmp_file);
+            lastError.clear();
+            return UserInfo(username);
+        }
+
+        // 优先级2: tty1 (通常是第一个虚拟控制台)
+        if (is_tty1) {
+            fclose(utmp_file);
+            lastError.clear();
+            return UserInfo(username);
+        }
+
+        // 优先级3: 其他 tty (如 tty7 图形界面)
+        if (is_tty && !primaryUser.valid) {
+            primaryUser = UserInfo(username);
+        }
+
+        // 优先级4: pts (远程登录或终端仿真器)
+        if (is_pts && !secondaryUser.valid) {
+            secondaryUser = UserInfo(username);
+        }
+    }
+
+    fclose(utmp_file);
+
+    // 返回找到的用户（按优先级）
+    if (primaryUser.valid) {
+        lastError.clear();
+        return primaryUser;
+    }
+
+    if (secondaryUser.valid) {
+        lastError.clear();
+        return secondaryUser;
+    }
+
+    lastError = "No active user session found in utmp";
     return UserInfo();
 }
 
 // 方法4: 回退到 getuid()（获取当前进程用户）
 UserLoginDetector::UserInfo UserLoginDetector::getCurrentUser_Fallback() {
     uid_t uid = getuid();
+    errno = 0;  // 清除错误状态
     struct passwd *pw = getpwuid(uid);
 
-    if (pw != nullptr && pw->pw_name != nullptr) {
+    if (pw != nullptr && pw->pw_name != nullptr && strlen(pw->pw_name) > 0) {
         lastError.clear();
         return UserInfo(std::string(pw->pw_name));
     } else {
         if (pw == nullptr) {
-            lastError = "getpwuid failed: ";
-            lastError += strerror(errno);
+            if (errno != 0) {
+                lastError = "getpwuid(" + std::to_string(uid) + ") failed: " + strerror(errno);
+            } else {
+                lastError = "getpwuid(" + std::to_string(uid) + ") returned NULL (user not found)";
+            }
         } else {
             lastError = "getpwuid returned NULL pw_name";
         }
-        std::cerr << lastError << std::endl;
+        std::cerr << "[Fallback] " << lastError << std::endl;
         return UserInfo();
     }
 }
